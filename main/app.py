@@ -623,11 +623,37 @@ class PowerTrackerApp(
 
         f_title = tk.Frame(f_brand, bg=THEME["bg"])
         f_title.pack(side="left")
-        tk.Label(f_title, text=f"WATTCOST v{APP_VERSION}", font=(f_font, fs(10), "bold"),
-                 fg=THEME["text_primary"], bg=THEME["bg"]).pack(anchor="w")
+        lbl_brand_title = tk.Label(f_title, text=f"WATTCOST v{APP_VERSION}", font=(f_font, fs(10), "bold"),
+                                   fg=THEME["text_primary"], bg=THEME["bg"], cursor="hand2")
+        lbl_brand_title.pack(anchor="w")
         self.lbl_subtitle = tk.Label(f_title, text=_t("app_subtitle", "HaYTooL • PC Güç & TL Monitörü"), font=(f_font, fs(7)),
-                                     fg=THEME["text_muted"], bg=THEME["bg"])
+                                     fg=THEME["text_muted"], bg=THEME["bg"], cursor="hand2")
         self.lbl_subtitle.pack(anchor="w")
+
+        def _open_brand_website(_e=None):
+            try:
+                import webbrowser
+                webbrowser.open("https://haytokoraz.github.io/WattCost/")
+            except Exception:
+                pass
+
+        brand_tip = _t("brand_website_tip", "Web sayfasını aç: https://haytokoraz.github.io/WattCost/")
+        for _bw in (f_brand, f_title, lbl_brand_title, self.lbl_subtitle):
+            _bw.config(cursor="hand2")
+            _bw.bind("<Button-1>", _open_brand_website)
+            _bw.bind("<Enter>", lambda _e, t=lbl_brand_title: t.config(fg=THEME["accent_cyan"]))
+            _bw.bind("<Leave>", lambda _e, t=lbl_brand_title: t.config(fg=THEME["text_primary"]))
+        if logo_loaded:
+            try:
+                lbl_logo.config(cursor="hand2")
+                lbl_logo.bind("<Button-1>", _open_brand_website)
+                lbl_logo.bind("<Enter>", lambda _e, t=lbl_brand_title: t.config(fg=THEME["accent_cyan"]))
+                lbl_logo.bind("<Leave>", lambda _e, t=lbl_brand_title: t.config(fg=THEME["text_primary"]))
+                self.add_tooltip(lbl_logo, brand_tip)
+            except Exception:
+                pass
+        self.add_tooltip(lbl_brand_title, brand_tip)
+        self.add_tooltip(self.lbl_subtitle, brand_tip)
 
         # --- ÜST MENÜ TABLARI (⚡ Cost | ⚙️ PowerPlan | 🤖 SmartSwitch | ⚖️ Compare) ---
         self.f_tabs = tk.Frame(header, bg=THEME["bg"])
@@ -1318,9 +1344,12 @@ class PowerTrackerApp(
         else:
             vals = getattr(self, "_last_vals", (150.0, 0.40, 0.0, 0.0, 0.0))
             hw = getattr(self, "_last_hw", None)
-            txt = self.get_rtss_text(vals[0], vals[1], vals[2], vals[3], vals[4], hw_stats=hw)
-            if txt and txt.strip() and hasattr(self, "rtss") and self.rtss:
-                self.rtss.update_osd(txt)
+            if hasattr(self, "push_rtss_osd"):
+                self.push_rtss_osd(vals, hw_stats=hw)
+            elif hasattr(self, "rtss") and self.rtss:
+                txt = self.get_rtss_text(vals[0], vals[1], vals[2], vals[3], vals[4], hw_stats=hw)
+                if txt and txt.strip():
+                    self.rtss.update_osd(txt)
 
         self.refresh_rtss_preview()
         if hasattr(self, "tray_icon") and self.tray_icon:
@@ -1627,7 +1656,7 @@ class PowerTrackerApp(
             self._last_watt = total_wall_w
             self._last_hourly = hourly_tl
 
-            if hasattr(self, 'smart_switcher') and self.smart_switcher.enabled:
+            if hasattr(self, 'smart_switcher') and self.smart_switcher.enabled and not getattr(self, '_app_rule_tier_lock', False):
                 try:
                     is_rtss_active = hasattr(self, 'rtss') and getattr(self.rtss, 'is_running', False)
                     self.smart_switcher.evaluate(is_rtss_active, gpu_uti, cpu_uti, total_wall_w)
@@ -1662,7 +1691,9 @@ class PowerTrackerApp(
                 today_tl = 0.0
 
             self.refresh_rtss_preview((total_wall_w, hourly_tl, total_tl, kwh, today_tl))
-            if hasattr(self, 'rtss') and self.rtss:
+            if hasattr(self, 'push_rtss_osd'):
+                self.push_rtss_osd((total_wall_w, hourly_tl, total_tl, kwh, today_tl), hw_stats=self._last_hw)
+            elif hasattr(self, 'rtss') and self.rtss:
                 if self.config.get("rtss_enabled", True):
                     try:
                         rtss_text = self.get_rtss_text(total_wall_w, hourly_tl, total_tl, kwh, today_tl, hw_stats=self._last_hw)

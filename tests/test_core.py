@@ -188,6 +188,32 @@ class WattCostCoreTests(unittest.TestCase):
             HistoryManager._pending_deltas = orig_deltas
             HistoryManager._dirty = orig_dirty
 
+    def test_rtss_app_rules_position_and_hide(self):
+        from config_manager import (
+            parse_rtss_app_rules,
+            parse_rtss_app_rules_full,
+            serialize_rtss_app_rules,
+            get_effective_rtss_position,
+        )
+        raw_json = serialize_rtss_app_rules({
+            r"C:\Games\CS2\cs2.exe": {"action": "top_left", "path": r"C:\Games\CS2\cs2.exe", "tier": "4"},
+            "VALORANT-Win64-Shipping.exe": "hide",
+            "invalid.exe": "unknown_action",
+        })
+        cfg = {"rtss_position": "bottom_right", "rtss_app_rules_json": raw_json}
+        rules = parse_rtss_app_rules(cfg)
+        self.assertEqual(rules, {
+            "cs2.exe": "top_left",
+            "valorant-win64-shipping.exe": "hide",
+        })
+        full = parse_rtss_app_rules_full(cfg)
+        self.assertEqual(full["cs2.exe"], {"action": "top_left", "path": r"C:\Games\CS2\cs2.exe", "tier": "4"})
+        self.assertEqual(full["valorant-win64-shipping.exe"], {"action": "hide", "path": "", "tier": ""})
+        self.assertEqual(get_effective_rtss_position(cfg, "CS2.exe"), "top_left")
+        self.assertIsNone(get_effective_rtss_position(cfg, "valorant-win64-shipping.exe"))
+        self.assertEqual(get_effective_rtss_position(cfg, "notepad.exe"), "bottom_right")
+        self.assertEqual(get_effective_rtss_position(cfg, ""), "bottom_right")
+
 
 if __name__ == "__main__":
     unittest.main()

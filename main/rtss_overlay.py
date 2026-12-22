@@ -246,6 +246,257 @@ class RTSSOverlay:
 
 
 
+_NOISE_EXES = frozenset({
+    "applicationframehost.exe",
+    "textinputhost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "systemsettings.exe",
+    "lockapp.exe",
+})
+
+
+def _get_exe_path_for_pid(pid: int) -> str:
+    """Verilen Windows PID için tam çalıştırılabilir dosya yolunu döner."""
+    if not pid:
+        return ""
+    k32 = ctypes.windll.kernel32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h_proc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h_proc:
+        return ""
+    try:
+        buf_len = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(1024)
+        if k32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(buf_len)):
+            return buf.value
+    except Exception:
+        pass
+    finally:
+        k32.CloseHandle(h_proc)
+    return ""
+
+
+def _get_exe_name_for_pid(pid: int) -> str:
+    """Verilen Windows PID için çalıştırılabilir dosya adını (küçük harf) döner."""
+    path = _get_exe_path_for_pid(pid)
+    return os.path.basename(path).lower() if path else ""
+
+
+def _resolve_uwp_child_exe(hwnd, parent_pid: int) -> str:
+    """ApplicationFrameHost.exe (UWP/Store) pencerelerinde gerçek alt süreç .exe adını bulur."""
+    found = [""]
+    try:
+        u32 = ctypes.windll.user32
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _child_cb(child_hwnd, _lparam):
+            try:
+                cpid = wintypes.DWORD(0)
+                u32.GetWindowThreadProcessId(child_hwnd, ctypes.byref(cpid))
+                if cpid.value and cpid.value != parent_pid:
+                    exe = _get_exe_name_for_pid(cpid.value)
+                    if exe and exe != "applicationframehost.exe":
+                        found[0] = exe
+                        return False
+            except Exception:
+                pass
+            return True
+
+        u32.EnumChildWindows(hwnd, _child_cb, 0)
+    except Exception:
+        pass
+    return found[0]
+
+
+def get_foreground_exe_name() -> str:
+    """O an önde olan (aktif) pencerenin .exe adını döner; UWP uygulamaları dahil."""
+    try:
+        u32 = ctypes.windll.user32
+        hwnd = u32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        exe = _get_exe_name_for_pid(pid.value)
+        if exe == "applicationframehost.exe":
+            real_exe = _resolve_uwp_child_exe(hwnd, pid.value)
+            if real_exe:
+                return real_exe
+        return exe
+    except Exception:
+        return ""
+
+
+def list_running_window_apps() -> list[tuple[str, str, str]]:
+    """Açık ve görünür pencerelerin (exe_adı, pencere_başlığı, tam_yol) listesini döner."""
+    results: dict[str, tuple[str, str]] = {}
+    try:
+        u32 = ctypes.windll.user32
+        own_pid = os.getpid()
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_cb(hwnd, _lparam):
+            try:
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                length = u32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                pid = wintypes.DWORD(0)
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if not pid.value or pid.value == own_pid:
+                    return True
+                full_path = _get_exe_path_for_pid(pid.value)
+                exe = os.path.basename(full_path).lower() if full_path else ""
+                if exe == "applicationframehost.exe":
+                    real_exe = _resolve_uwp_child_exe(hwnd, pid.value)
+                    if real_exe:
+                        exe = real_exe
+                if not exe or exe in _NOISE_EXES:
+                    return True
+                if exe not in results:
+                    tbuf = ctypes.create_unicode_buffer(length + 1)
+                    u32.GetWindowTextW(hwnd, tbuf, length + 1)
+                    title = tbuf.value.strip()
+                    if title:
+                        results[exe] = (title, full_path)
+            except Exception:
+                pass
+            return True
+
+        u32.EnumWindows(_enum_cb, 0)
+    except Exception:
+        pass
+    return sorted(((exe, v[0], v[1]) for exe, v in results.items()), key=lambda item: item[0])
+
+
+def list_running_window_exes() -> list[tuple[str, str]]:
+    """Açık ve görünür pencerelerin (exe_adı, pencere_başlığı) listesini döner."""
+    return [(exe, title) for exe, title, _path in list_running_window_apps()]
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+def get_running_exe_names() -> set[str]:
+    """O an çalışan tüm işlemlerin küçük harfli .exe adlarını tek bir hızlı snapshot ile döner."""
+    names: set[str] = set()
+    TH32CS_SNAPPROCESS = 0x00000002
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    h_snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not h_snap or h_snap == ctypes.c_void_p(-1).value:
+        return names
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        if k32.Process32FirstW(h_snap, ctypes.byref(pe)):
+            while True:
+                exe = str(pe.szExeFile or "").strip().lower()
+                if exe:
+                    names.add(exe)
+                if not k32.Process32NextW(h_snap, ctypes.byref(pe)):
+                    break
+    except Exception:
+        pass
+    finally:
+        k32.CloseHandle(h_snap)
+    return names
+
+
+def is_exe_running(exe_name: str) -> bool:
+    """Belirtilen .exe adının arka planda hâlâ çalışıp çalışmadığını kontrol eder."""
+    target = os.path.basename(str(exe_name or "").strip()).lower()
+    if not target:
+        return False
+    return target in get_running_exe_names()
+
+
+def extract_exe_icon_pil(path: str, size: int = 20):
+    """Bir .exe dosyasının simgesini PIL.Image (RGBA) olarak çıkarır; başarısızsa None döner."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        import win32gui
+        import win32ui
+        import win32con
+        from PIL import Image
+    except Exception:
+        return None
+
+    large, small = None, None
+    hicon = None
+    hdc = None
+    hbmp = None
+    try:
+        large, small = win32gui.ExtractIconEx(path, 0)
+        hicon = (large[0] if large else None) or (small[0] if small else None)
+        if not hicon:
+            return None
+
+        ico_x = 32
+        ico_y = 32
+        screen_dc = win32gui.GetDC(0)
+        try:
+            dc = win32ui.CreateDCFromHandle(screen_dc)
+            hdc = dc.CreateCompatibleDC()
+            hbmp = win32ui.CreateBitmap()
+            hbmp.CreateCompatibleBitmap(dc, ico_x, ico_y)
+            hdc.SelectObject(hbmp)
+            # Şeffaf arka plan temizliği (alpha kanalını korumak için 32-bit DrawIconEx)
+            hdc.DrawIcon((0, 0), hicon)
+            bmpinfo = hbmp.GetInfo()
+            bmpstr = hbmp.GetBitmapBits(True)
+            img = Image.frombuffer(
+                "RGBA",
+                (bmpinfo["bmWidth"], bmpinfo["bmHeight"]),
+                bmpstr,
+                "raw",
+                "BGRA",
+                0,
+                1,
+            )
+            # Alpha tamamen 0 geldiyse RGB + non-black maskesi uygula
+            alpha_ext = img.getchannel("A").getextrema()
+            if alpha_ext == (0, 0):
+                img = img.convert("RGB").convert("RGBA")
+            if img.size != (size, size):
+                img = img.resize((size, size), Image.LANCZOS)
+            return img
+        finally:
+            if hdc is not None:
+                try:
+                    hdc.DeleteDC()
+                except Exception:
+                    pass
+            win32gui.ReleaseDC(0, screen_dc)
+    except Exception:
+        return None
+    finally:
+        for grp in (large, small):
+            if grp:
+                for ic in grp:
+                    try:
+                        win32gui.DestroyIcon(ic)
+                    except Exception:
+                        pass
+
+
 def _watch_and_clear(pid, app_name):
     """Verilen PID kapanana kadar bekler, sonra OSD slotunu temizler."""
     k32 = ctypes.windll.kernel32

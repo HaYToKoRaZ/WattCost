@@ -1,4 +1,4 @@
-﻿"""
+"""
 WattCost HaYTooL - Yapılandırma ve Tema Yöneticisi Modülü
 Uygulamanın tüm INI ayar tanımları, varsayılanları, renk paleti ve ölçekleme yardımcıları.
 """
@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 
 SINGLE_INSTANCE_PORT = 47892
-APP_VERSION = "8.0"
+APP_VERSION = "8.6"
 
 def is_windows_dark_mode() -> bool:
     """Windows sistem temasının Koyu (Dark) modda olup olmadığını okur."""
@@ -267,6 +267,92 @@ def calculate_wall_power_w(cpu_w: float, gpu_w: float, cfg: dict, custom_devices
 
     return max(40.0, pc_wall_w + ext_wall)
 
+
+VALID_RTSS_RULE_ACTIONS = ("top_left", "top_right", "bottom_left", "bottom_right", "hide")
+VALID_RTSS_RULE_TIERS = ("", "1", "2", "3", "4")
+
+
+def parse_rtss_app_rules_full(cfg: dict) -> dict[str, dict[str, str]]:
+    """Config içindeki uygulama bazlı RTSS OSD kurallarını tam formatta döner:
+    {exe: {'action': ..., 'path': ..., 'tier': ''|'1'|'2'|'3'|'4'}}.
+    """
+    raw = cfg.get("rtss_app_rules_json", "{}")
+    if isinstance(raw, dict):
+        parsed = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return {}
+    else:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for k, v in parsed.items():
+        exe = os.path.basename(str(k or "").strip()).lower()
+        if not exe:
+            continue
+        path = ""
+        tier = ""
+        if isinstance(v, dict):
+            act = str(v.get("action", "") or "").strip().lower()
+            path = str(v.get("path", "") or "").strip()
+            raw_tier = str(v.get("tier", "") or "").strip().lower().replace("tier", "")
+            tier = raw_tier if raw_tier in VALID_RTSS_RULE_TIERS else ""
+        else:
+            act = str(v or "").strip().lower()
+        if act in VALID_RTSS_RULE_ACTIONS:
+            out[exe] = {"action": act, "path": path, "tier": tier}
+    return out
+
+
+def parse_rtss_app_rules(cfg: dict) -> dict[str, str]:
+    """Config içindeki uygulama bazlı RTSS OSD kurallarını {exe: action} formatında döner."""
+    full = parse_rtss_app_rules_full(cfg)
+    return {exe: entry["action"] for exe, entry in full.items()}
+
+
+def serialize_rtss_app_rules(rules: dict) -> str:
+    """Uygulama bazlı RTSS OSD kurallarını temizleyip JSON string'e çevirir (eski ve yeni formatı destekler)."""
+    clean: dict[str, dict[str, str] | str] = {}
+    for k, v in (rules or {}).items():
+        exe = os.path.basename(str(k or "").strip()).lower()
+        if not exe:
+            continue
+        if isinstance(v, dict):
+            act = str(v.get("action", "") or "").strip().lower()
+            path = str(v.get("path", "") or "").strip()
+            raw_tier = str(v.get("tier", "") or "").strip().lower().replace("tier", "")
+            tier = raw_tier if raw_tier in VALID_RTSS_RULE_TIERS else ""
+            if act in VALID_RTSS_RULE_ACTIONS:
+                entry = {"action": act, "path": path}
+                if tier:
+                    entry["tier"] = tier
+                clean[exe] = entry
+        else:
+            act = str(v or "").strip().lower()
+            if act in VALID_RTSS_RULE_ACTIONS:
+                clean[exe] = act
+    return json.dumps(clean, ensure_ascii=False)
+
+
+def get_effective_rtss_position(cfg: dict, foreground_exe: str | None = None) -> str | None:
+    """Öndeki uygulamaya göre etkin RTSS konumunu döner; gizlenecekse None döner."""
+    default_pos = str(cfg.get("rtss_position", "top_right") or "top_right")
+    if default_pos not in ("top_left", "top_right", "bottom_left", "bottom_right"):
+        default_pos = "top_right"
+    if foreground_exe:
+        exe = os.path.basename(str(foreground_exe).strip()).lower()
+        if exe:
+            rule = parse_rtss_app_rules(cfg).get(exe)
+            if rule == "hide":
+                return None
+            if rule in ("top_left", "top_right", "bottom_left", "bottom_right"):
+                return rule
+    return default_pos
+
+
 CONFIG_METADATA = [
     # --- [Genel_Ayarlar] ---
     {"section": "Genel_Ayarlar", "key": "always_on_top", "default": False,
@@ -425,6 +511,9 @@ CONFIG_METADATA = [
     {"section": "RTSS_Oyun_Ici_Gosterge", "key": "rtss_position", "default": "top_right",
      "tr": "RTSS OSD ekran konumu ('top_left', 'top_right', 'bottom_left', 'bottom_right')",
      "en": "RTSS in-game OSD position ('top_left', 'top_right', 'bottom_left', 'bottom_right')"},
+    {"section": "RTSS_Oyun_Ici_Gosterge", "key": "rtss_app_rules_json", "default": "{}",
+     "tr": "Uygulamaya ozel RTSS OSD konumu veya gizleme kurallari (JSON)",
+     "en": "Per-app RTSS OSD position or hide rules (JSON)"},
     {"section": "RTSS_Oyun_Ici_Gosterge", "key": "rtss_show_kwh", "default": False,
      "tr": "Saatlik tuketimin yaninda kWh birimini de goster (true / false)",
      "en": "Show kWh unit alongside hourly consumption (true / false)"},

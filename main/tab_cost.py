@@ -2,12 +2,25 @@
 WattCost HaYTooL - Cost & RTSS Overlay Tab Modülü
 Genel oturum/donanım kartları, cihazlar, Zalman LCD ve RivaTuner (RTSS) OSD ayarlarını yönetir.
 """
+import os
+import subprocess
 import time
 import tkinter as tk
-from tkinter import ttk
-from config_manager import THEME, UI_SCALE, fs
+from tkinter import ttk, filedialog
+from config_manager import (
+    THEME, UI_SCALE, fs, apply_dark_titlebar,
+    parse_rtss_app_rules, parse_rtss_app_rules_full,
+    serialize_rtss_app_rules, get_effective_rtss_position,
+)
 from history_manager import HistoryManager
 from language_manager import _t
+from rtss_overlay import (
+    get_foreground_exe_name,
+    list_running_window_apps,
+    get_running_exe_names,
+    is_exe_running,
+    extract_exe_icon_pil,
+)
 
 
 class CostTabMixin:
@@ -652,6 +665,16 @@ class CostTabMixin:
         self.make_btn(f_pos_hk, "✕", _clear_hk, fg=THEME["text_muted"], padx=5,
                       tooltip=_t("rtss_clr_hotkey_tip", "Atanmış kısayol tuşunu kaldır")).pack(side="left")
 
+        self.btn_rtss_app_rules = self.make_btn(
+            f_pos_hk,
+            self._rtss_rules_btn_text(),
+            self.open_rtss_app_rules_dialog,
+            fg=THEME["accent_purple"],
+            padx=8,
+            tooltip=_t("rtss_app_rules_tip", "Seçtiğiniz oyun veya uygulamalara özel OSD konumu belirleyin ya da göstergeyi gizleyin")
+        )
+        self.btn_rtss_app_rules.pack(side="right", padx=(4, 0))
+
         # Kenar Boşlukları (Margin X, Margin Y)
         f_margins = tk.Frame(card, bg=THEME["card_bg"])
         f_margins.pack(fill="x", padx=12, pady=(2, 4))
@@ -956,16 +979,9 @@ class CostTabMixin:
         self.refresh_rtss_preview()
 
         if hasattr(self, "rtss") and self.rtss:
-            if not c.get("rtss_enabled", True):
-                self.rtss.release_osd()
-            else:
-                vals = getattr(self, "_last_vals", (150.0, 0.40, 0.0, 0.0, 0.0))
-                hw = getattr(self, "_last_hw", None)
-                txt = self.get_rtss_text(vals[0], vals[1], vals[2], vals[3], vals[4], hw_stats=hw)
-                if txt and txt.strip():
-                    self.rtss.update_osd(txt)
-                else:
-                    self.rtss.release_osd()
+            vals = getattr(self, "_last_vals", (150.0, 0.40, 0.0, 0.0, 0.0))
+            hw = getattr(self, "_last_hw", None)
+            self.push_rtss_osd(vals, hw_stats=hw)
 
     def refresh_rtss_preview(self, vals=None):
         if vals is not None:
@@ -984,7 +1000,597 @@ class CostTabMixin:
         self.total_energy_wh = 0.0
         self.last_update = time.time()
 
-    def get_rtss_text(self, total_wall_w, hourly_tl, total_tl, kwh, today_tl=0.0, hw_stats=None, custom_cfg=None):
+    def _rtss_rules_btn_text(self):
+        cnt = len(parse_rtss_app_rules(self.config))
+        base = _t("rtss_btn_app_rules", "🎮 Uygulama Kuralları")
+        return f"{base} ({cnt})" if cnt > 0 else base
+
+    def _refresh_rtss_app_rules_btn(self):
+        if hasattr(self, "btn_rtss_app_rules") and self.btn_rtss_app_rules and self.btn_rtss_app_rules.winfo_exists():
+            self.btn_rtss_app_rules.config(text=self._rtss_rules_btn_text())
+
+    def _sync_app_rule_tier(self, target_exe: str, rules_full: dict):
+        """Aktif veya Alt+Tab'da açık kalan oyunun Akıllı Geçiş kademesini uygular;
+        oyun kapandığında bir önceki kademe ve otomasyon moduna geri döner.
+        """
+        sw = getattr(self, "smart_switcher", None)
+        if sw is None:
+            return
+        entry = rules_full.get(target_exe) if target_exe else None
+        desired_tier = str(entry.get("tier", "") or "") if entry else ""
+
+        if desired_tier in ("1", "2", "3", "4"):
+            desired_key = f"tier{desired_tier}"
+            if not getattr(self, "_app_rule_tier_lock", False):
+                self._pre_rule_tier = getattr(sw, "current_tier", None)
+                self._pre_rule_was_auto = bool(getattr(sw, "enabled", False))
+            self._app_rule_tier_lock = True
+            self._active_tier_rule_exe = target_exe
+            if getattr(sw, "current_tier", None) != desired_key:
+                try:
+                    sw._apply_tier(
+                        desired_key,
+                        reason=_t("smart_reason_app_rule", "Uygulama Kuralı ({exe})").format(exe=target_exe),
+                    )
+                    if hasattr(self, "refresh_power_plans_ui"):
+                        self.refresh_power_plans_ui()
+                except Exception:
+                    pass
+        else:
+            if getattr(self, "_app_rule_tier_lock", False):
+                prev_tier = getattr(self, "_pre_rule_tier", None)
+                prev_auto = getattr(self, "_pre_rule_was_auto", None)
+                self._app_rule_tier_lock = False
+                self._active_tier_rule_exe = None
+                self._pre_rule_tier = None
+                self._pre_rule_was_auto = None
+                if prev_tier and getattr(sw, "current_tier", None) != prev_tier:
+                    try:
+                        sw._apply_tier(
+                            prev_tier,
+                            reason=_t("smart_reason_app_rule_restore", "Oyun kapandı — önceki profile dönüldü"),
+                        )
+                        if hasattr(self, "refresh_power_plans_ui"):
+                            self.refresh_power_plans_ui()
+                    except Exception:
+                        pass
+                if prev_auto is not None:
+                    try:
+                        sw.enabled = bool(prev_auto)
+                    except Exception:
+                        pass
+
+    def push_rtss_osd(self, vals, hw_stats=None):
+        """Öndeki uygulamaya özel kurala göre RTSS OSD konumunu ve Akıllı Geçiş kademesini uygular.
+        Alt+Tab yapıldığında kurallı oyun/uygulama arka planda açık olduğu sürece
+        kendi kuralını (konum, gizleme ve Akıllı Geçiş kademesi) korumaya devam eder.
+        """
+        try:
+            fg_exe = get_foreground_exe_name()
+        except Exception:
+            fg_exe = ""
+
+        rules_full = parse_rtss_app_rules_full(self.config)
+        target_exe = fg_exe
+        if fg_exe and fg_exe in rules_full:
+            self._active_rule_exe = fg_exe
+        else:
+            sticky = getattr(self, "_active_rule_exe", None)
+            if sticky and sticky in rules_full:
+                try:
+                    still_running = is_exe_running(sticky)
+                except Exception:
+                    still_running = False
+                if still_running:
+                    target_exe = sticky
+                else:
+                    self._active_rule_exe = None
+            else:
+                self._active_rule_exe = None
+
+        self._sync_app_rule_tier(target_exe, rules_full)
+
+        if not (hasattr(self, "rtss") and self.rtss):
+            return
+        if not self.config.get("rtss_enabled", True):
+            try:
+                self.rtss.release_osd()
+            except Exception:
+                pass
+            return
+
+        eff_pos = get_effective_rtss_position(self.config, target_exe)
+        if eff_pos is None:
+            try:
+                self.rtss.release_osd()
+            except Exception:
+                pass
+            return
+        try:
+            txt = self.get_rtss_text(
+                vals[0], vals[1], vals[2], vals[3], vals[4],
+                hw_stats=hw_stats, pos_override=eff_pos
+            )
+            if txt and txt.strip():
+                self.rtss.update_osd(txt)
+            else:
+                self.rtss.release_osd()
+        except Exception:
+            pass
+
+    def open_rtss_app_rules_dialog(self):
+        """Oyun / uygulama bazlı RTSS OSD konum ve gizleme kuralları penceresini açar."""
+        if hasattr(self, "_rtss_rules_win") and self._rtss_rules_win and self._rtss_rules_win.winfo_exists():
+            self._rtss_rules_win.lift()
+            self._rtss_rules_win.focus_force()
+            return
+
+        f_font = THEME["font_family"]
+        win = tk.Toplevel(self.root)
+        win.title(_t("rtss_rules_win_title", "Oyun / Uygulama Bazlı OSD Kuralları"))
+        win.configure(bg=THEME["bg"])
+        win.geometry("980x560")
+        win.minsize(860, 440)
+        win.transient(self.root)
+        apply_dark_titlebar(win)
+        self._rtss_rules_win = win
+        win._icon_refs = {}  # type: ignore[attr-defined]
+
+        def _get_row_icon(exe_path: str):
+            if not exe_path:
+                return None
+            key = os.path.normpath(exe_path).lower()
+            if key in win._icon_refs:
+                return win._icon_refs[key]
+            pil_img = extract_exe_icon_pil(exe_path, size=20)
+            if pil_img is None:
+                win._icon_refs[key] = None
+                return None
+            try:
+                from PIL import ImageTk
+                photo = ImageTk.PhotoImage(pil_img, master=win)
+                win._icon_refs[key] = photo
+                return photo
+            except Exception:
+                win._icon_refs[key] = None
+                return None
+
+        action_labels = {
+            "hide": _t("rtss_rule_hide", "🚫 Gizle (Gösterme)"),
+            "top_left": _t("rtss_pos_top_left", "↖ Sol Üst"),
+            "top_right": _t("rtss_pos_top_right", "↗ Sağ Üst (Varsayılan)"),
+            "bottom_left": _t("rtss_pos_bottom_left", "↙ Sol Alt"),
+            "bottom_right": _t("rtss_pos_bottom_right", "↘ Sağ Alt"),
+        }
+        rev_action_labels = {v: k for k, v in action_labels.items()}
+
+        tier_labels = {
+            "": _t("rtss_tier_none", "— Değiştirme"),
+            "1": _t("rtss_tier_1", "K1 · Ultra Tasarruf"),
+            "2": _t("rtss_tier_2", "K2 · Dengeli"),
+            "3": _t("rtss_tier_3", "K3 · Performans"),
+            "4": _t("rtss_tier_4", "K4 · Maksimum"),
+        }
+        rev_tier_labels = {v: k for k, v in tier_labels.items()}
+
+        # Üst Başlık Şeridi
+        f_title = tk.Frame(win, bg=THEME["bg"])
+        f_title.pack(fill="x", padx=16, pady=(14, 2))
+        tk.Label(
+            f_title,
+            text=_t("rtss_rules_header", "🎮 Oyun & Uygulama Bazlı OSD Kuralları"),
+            font=(f_font, fs(12), "bold"),
+            fg=THEME["text_primary"],
+            bg=THEME["bg"],
+        ).pack(side="left")
+        lbl_count_badge = tk.Label(
+            f_title,
+            text="",
+            font=(f_font, fs(7), "bold"),
+            fg=THEME["accent_cyan"],
+            bg=THEME["card_inner"],
+            padx=8,
+            pady=3,
+        )
+        lbl_count_badge.pack(side="right")
+
+        tk.Label(
+            win,
+            text=_t("rtss_rules_desc", "Seçtiğiniz oyun veya uygulama açıkken OSD konumu otomatik değişir veya gizlenir. Alt+Tab yaptığınızda kural oyun kapanana kadar korunur."),
+            font=(f_font, fs(8)),
+            fg=THEME["text_muted"],
+            bg=THEME["bg"],
+            wraplength=820,
+            justify="left",
+        ).pack(fill="x", padx=16, pady=(0, 8))
+
+        # --- Kural Ekleme Kartı ---
+        add_card = self.create_card(win, pady=(0, 8))
+        add_card.pack_configure(padx=14)
+
+        f_pick = tk.Frame(add_card, bg=THEME["card_bg"])
+        f_pick.pack(fill="x", padx=12, pady=(10, 4))
+
+        tk.Label(f_pick, text=_t("rtss_rules_lbl_app", "Uygulama (.exe):"), font=(f_font, fs(8), "bold"),
+                 fg=THEME["text_primary"], bg=THEME["card_bg"]).pack(side="left")
+
+        exe_combo = ttk.Combobox(f_pick, font=(f_font, fs(8)), width=44)
+        exe_combo.pack(side="left", fill="x", expand=True, padx=(8, 4))
+
+        display_to_info: dict[str, tuple[str, str]] = {}
+        running_paths: dict[str, str] = {}
+        selected_browse_path = {"path": ""}
+
+        def _populate_running():
+            display_to_info.clear()
+            running_paths.clear()
+            items = []
+            for exe, title, full_path in list_running_window_apps():
+                if full_path:
+                    running_paths[exe] = full_path
+                short_t = title if len(title) <= 38 else title[:35] + "..."
+                lbl = f"{exe}  —  {short_t}"
+                display_to_info[lbl] = (exe, full_path)
+                items.append(lbl)
+            exe_combo["values"] = items
+
+        _populate_running()
+
+        self.make_btn(f_pick, "🔄", _populate_running, fg=THEME["accent_cyan"], padx=7,
+                      tooltip=_t("rtss_rules_refresh_tip", "Açık pencereler listesini yenile")).pack(side="left", padx=2)
+
+        def _browse_exe():
+            path = filedialog.askopenfilename(
+                parent=win,
+                title=_t("rtss_rules_browse_title", "Uygulama (.exe) Seçin"),
+                filetypes=[("Executable", "*.exe"), ("All files", "*.*")]
+            )
+            if path:
+                norm = os.path.normpath(path)
+                selected_browse_path["path"] = norm
+                exe_combo.set(os.path.basename(norm).lower())
+
+        self.make_btn(f_pick, _t("rtss_rules_btn_browse", "📂 Gözat"), _browse_exe,
+                      fg=THEME["accent_amber"], padx=10).pack(side="left", padx=(2, 0))
+
+        f_act = tk.Frame(add_card, bg=THEME["card_bg"])
+        f_act.pack(fill="x", padx=12, pady=(2, 10))
+
+        tk.Label(f_act, text=_t("rtss_rules_lbl_action", "Davranış:"), font=(f_font, fs(8), "bold"),
+                 fg=THEME["text_primary"], bg=THEME["card_bg"]).pack(side="left")
+
+        act_combo = ttk.Combobox(f_act, values=list(action_labels.values()), state="readonly",
+                                 font=(f_font, fs(8)), width=20)
+        act_combo.set(action_labels["hide"])
+        act_combo.pack(side="left", padx=(8, 12))
+
+        tk.Label(f_act, text=_t("rtss_rules_lbl_tier", "Akıllı Geçiş:"), font=(f_font, fs(8), "bold"),
+                 fg=THEME["text_primary"], bg=THEME["card_bg"]).pack(side="left")
+
+        tier_combo = ttk.Combobox(f_act, values=list(tier_labels.values()), state="readonly",
+                                  font=(f_font, fs(8)), width=18)
+        tier_combo.set(tier_labels[""])
+        tier_combo.pack(side="left", padx=(6, 10))
+
+        lbl_status = tk.Label(f_act, text="", font=(f_font, fs(8), "bold"), fg=THEME["accent_green"], bg=THEME["card_bg"])
+
+        def _flash_status(msg: str, color: str | None = None):
+            if lbl_status.winfo_exists():
+                lbl_status.config(text=msg, fg=color or THEME["accent_green"])
+                win.after(2600, lambda: lbl_status.config(text="") if lbl_status.winfo_exists() else None)
+
+        # --- Tablo Kartı ---
+        list_card = self.create_card(win, pady=(0, 8))
+        list_card.pack_configure(padx=14, fill="both", expand=True)
+
+        # Sabit Sütun Başlığı
+        hdr = tk.Frame(list_card, bg=THEME["card_inner"], height=32)
+        hdr.pack(fill="x", padx=10, pady=(10, 0))
+        hdr.grid_columnconfigure(0, minsize=210, weight=0)
+        hdr.grid_columnconfigure(1, weight=1)
+        hdr.grid_columnconfigure(2, minsize=150, weight=0)
+        hdr.grid_columnconfigure(3, minsize=160, weight=0)
+        hdr.grid_columnconfigure(4, minsize=175, weight=0)
+
+        hdr_style = dict(font=(f_font, fs(7), "bold"), fg=THEME["text_muted"], bg=THEME["card_inner"], anchor="w")
+        tk.Label(hdr, text=_t("rtss_rules_col_app", "UYGULAMA"), **hdr_style).grid(row=0, column=0, sticky="w", padx=(10, 6), pady=6)
+        tk.Label(hdr, text=_t("rtss_rules_col_path", "DOSYA KONUMU"), **hdr_style).grid(row=0, column=1, sticky="w", padx=6, pady=6)
+        tk.Label(hdr, text=_t("rtss_rules_col_tier", "AKILLI GEÇİŞ"), **hdr_style).grid(row=0, column=2, sticky="w", padx=6, pady=6)
+        tk.Label(hdr, text=_t("rtss_rules_col_action", "DAVRANIŞ"), **hdr_style).grid(row=0, column=3, sticky="w", padx=6, pady=6)
+        tk.Label(hdr, text=_t("rtss_rules_col_ops", "İŞLEMLER"), font=(f_font, fs(7), "bold"),
+                 fg=THEME["text_muted"], bg=THEME["card_inner"], anchor="e").grid(row=0, column=4, sticky="e", padx=(6, 10), pady=6)
+
+        body_wrap = tk.Frame(list_card, bg=THEME["card_bg"])
+        body_wrap.pack(fill="both", expand=True, padx=10, pady=(2, 10))
+
+        canvas = tk.Canvas(body_wrap, bg=THEME["card_bg"], highlightthickness=0)
+        sb = ttk.Scrollbar(body_wrap, orient="vertical", command=canvas.yview)
+        rows_frame = tk.Frame(canvas, bg=THEME["card_bg"])
+        rows_frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_id = canvas.create_window((0, 0), window=rows_frame, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y", padx=(4, 0))
+
+        def _save_rules(rules_full: dict[str, dict[str, str]]):
+            self.config["rtss_app_rules_json"] = serialize_rtss_app_rules(rules_full)
+            self.save_config()
+            self._refresh_rtss_app_rules_btn()
+            vals = getattr(self, "_last_vals", (150.0, 0.40, 0.0, 0.0, 0.0))
+            hw = getattr(self, "_last_hw", None)
+            self.push_rtss_osd(vals, hw_stats=hw)
+
+        def _open_location(path: str):
+            if not path:
+                _flash_status(_t("rtss_rules_no_path", "⚠ Bu kural için dosya yolu kayıtlı değil"), THEME["accent_amber"])
+                return
+            norm = os.path.normpath(path)
+            if os.path.isfile(norm):
+                try:
+                    # Windows explorer /select, argümanı tırnak içinde '/select,...' olursa çalışmaz;
+                    # tırnak yalnızca dosya yolunu sarmalamalıdır.
+                    subprocess.Popen(f'explorer.exe /select,"{norm}"')
+                except Exception:
+                    try:
+                        os.startfile(os.path.dirname(norm))
+                    except Exception as exc:
+                        _flash_status(f"⚠ {exc}", THEME["accent_rose"])
+            elif os.path.isdir(os.path.dirname(norm)):
+                try:
+                    os.startfile(os.path.dirname(norm))
+                except Exception as exc:
+                    _flash_status(f"⚠ {exc}", THEME["accent_rose"])
+            else:
+                _flash_status(_t("rtss_rules_file_missing", "⚠ Dosya konumda bulunamadı"), THEME["accent_rose"])
+
+        def _launch_exe(path: str):
+            if not path or not os.path.isfile(os.path.normpath(path)):
+                _flash_status(_t("rtss_rules_file_missing", "⚠ Dosya konumda bulunamadı"), THEME["accent_rose"])
+                return
+            norm = os.path.normpath(path)
+            try:
+                os.startfile(norm)
+                _flash_status(_t("rtss_rules_launched", "✓ Başlatıldı: {exe}").format(exe=os.path.basename(norm)))
+            except Exception as exc:
+                _flash_status(f"⚠ {exc}", THEME["accent_rose"])
+
+        def _short_path(p: str, max_len: int = 44) -> str:
+            if not p:
+                return _t("rtss_rules_path_unknown", "Konum kayıtlı değil")
+            if len(p) <= max_len:
+                return p
+            return "..." + p[-(max_len - 3):]
+
+        def _render_rows():
+            for w in rows_frame.winfo_children():
+                w.destroy()
+            rules_full = parse_rtss_app_rules_full(self.config)
+            lbl_count_badge.config(
+                text=_t("rtss_rules_count_badge", "{n} kural").format(n=len(rules_full))
+            )
+            if not rules_full:
+                tk.Label(
+                    rows_frame,
+                    text=_t("rtss_rules_empty", "Henüz uygulama kuralı yok. Yukarıdan bir .exe seçip ekleyin."),
+                    font=(f_font, fs(8)),
+                    fg=THEME["text_muted"],
+                    bg=THEME["card_bg"],
+                ).pack(pady=36)
+                return
+
+            # Çalışan uygulamaların yollarını eksik kayıtlara otomatik tamamla
+            backfilled = False
+            for exe, info in rules_full.items():
+                if not info.get("path") and exe in running_paths:
+                    info["path"] = running_paths[exe]
+                    backfilled = True
+            if backfilled:
+                _save_rules(rules_full)
+
+            running_now = get_running_exe_names()
+
+            for idx, (exe, info) in enumerate(sorted(rules_full.items())):
+                act = info.get("action", "hide")
+                path = info.get("path", "")
+                exists = bool(path and os.path.isfile(path))
+                is_running = exe in running_now
+                row_bg = THEME["card_inner"] if idx % 2 == 0 else THEME["card_bg"]
+
+                r_frame = tk.Frame(
+                    rows_frame,
+                    bg=row_bg,
+                    highlightbackground=THEME["accent_cyan"] if is_running else THEME["card_border"],
+                    highlightthickness=1,
+                )
+                r_frame.pack(fill="x", pady=3)
+                r_frame.grid_columnconfigure(0, minsize=210, weight=0)
+                r_frame.grid_columnconfigure(1, weight=1)
+                r_frame.grid_columnconfigure(2, minsize=150, weight=0)
+                r_frame.grid_columnconfigure(3, minsize=160, weight=0)
+                r_frame.grid_columnconfigure(4, minsize=175, weight=0)
+
+                dot_color = THEME["accent_rose"] if act == "hide" else THEME["accent_cyan"]
+                f_name = tk.Frame(r_frame, bg=row_bg)
+                f_name.grid(row=0, column=0, sticky="w", padx=(8, 6), pady=6)
+
+                icon_photo = _get_row_icon(path) if exists else None
+                if icon_photo is not None:
+                    tk.Label(f_name, image=icon_photo, bg=row_bg).pack(side="left", padx=(0, 7))
+                else:
+                    tk.Label(
+                        f_name,
+                        text="■",
+                        font=(f_font, fs(9), "bold"),
+                        fg=dot_color,
+                        bg=row_bg,
+                        width=2,
+                    ).pack(side="left", padx=(0, 5))
+
+                f_name_txt = tk.Frame(f_name, bg=row_bg)
+                f_name_txt.pack(side="left")
+                tk.Label(
+                    f_name_txt,
+                    text=exe,
+                    font=(f_font, fs(8), "bold"),
+                    fg=THEME["text_primary"],
+                    bg=row_bg,
+                    anchor="w",
+                ).pack(anchor="w")
+                if is_running:
+                    tk.Label(
+                        f_name_txt,
+                        text=_t("rtss_rules_running", "● Çalışıyor"),
+                        font=(f_font, fs(6), "bold"),
+                        fg=THEME["accent_green"],
+                        bg=row_bg,
+                        anchor="w",
+                    ).pack(anchor="w")
+
+                path_fg = THEME["text_secondary"] if exists else THEME["text_muted"]
+                lbl_path = tk.Label(
+                    r_frame,
+                    text=_short_path(path, 46),
+                    font=(f_font, fs(7)),
+                    fg=path_fg,
+                    bg=row_bg,
+                    anchor="w",
+                    justify="left",
+                )
+                lbl_path.grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+                if path:
+                    self.add_tooltip(lbl_path, path)
+
+                cur_tier = str(info.get("tier", "") or "")
+                tier_row_combo = ttk.Combobox(r_frame, values=list(tier_labels.values()), state="readonly",
+                                              font=(f_font, fs(8)), width=16)
+                tier_row_combo.set(tier_labels.get(cur_tier, tier_labels[""]))
+                tier_row_combo.grid(row=0, column=2, sticky="w", padx=6, pady=5)
+
+                def _make_tier_change(target_exe=exe, cb=tier_row_combo):
+                    def _on_tchg(_e):
+                        new_tier = rev_tier_labels.get(cb.get(), "")
+                        cur = parse_rtss_app_rules_full(self.config)
+                        entry = cur.get(target_exe, {"action": "hide", "path": "", "tier": ""})
+                        entry["tier"] = new_tier
+                        cur[target_exe] = entry
+                        _save_rules(cur)
+                        _render_rows()
+                    return _on_tchg
+
+                tier_row_combo.bind("<<ComboboxSelected>>", _make_tier_change())
+
+                row_combo = ttk.Combobox(r_frame, values=list(action_labels.values()), state="readonly",
+                                         font=(f_font, fs(8)), width=17)
+                row_combo.set(action_labels.get(act, action_labels["hide"]))
+                row_combo.grid(row=0, column=3, sticky="w", padx=6, pady=5)
+
+                def _make_change(target_exe=exe, cb=row_combo):
+                    def _on_chg(_e):
+                        new_act = rev_action_labels.get(cb.get(), "hide")
+                        cur = parse_rtss_app_rules_full(self.config)
+                        entry = cur.get(target_exe, {"action": new_act, "path": "", "tier": ""})
+                        entry["action"] = new_act
+                        cur[target_exe] = entry
+                        _save_rules(cur)
+                        _render_rows()
+                    return _on_chg
+
+                row_combo.bind("<<ComboboxSelected>>", _make_change())
+
+                f_ops = tk.Frame(r_frame, bg=row_bg)
+                f_ops.grid(row=0, column=4, sticky="e", padx=(4, 6), pady=4)
+
+                btn_dir_fg = THEME["accent_amber"] if path else THEME["text_muted"]
+                self.make_btn(
+                    f_ops,
+                    _t("rtss_rules_btn_open_dir", "📂 Konum"),
+                    lambda p=path: _open_location(p),
+                    fg=btn_dir_fg,
+                    padx=6,
+                    pady=2,
+                    tooltip=_t("rtss_rules_open_dir_tip", "Dosyanın bulunduğu klasörü Windows Gezgini'nde aç"),
+                ).pack(side="left", padx=2)
+
+                btn_run_fg = THEME["accent_green"] if exists else THEME["text_muted"]
+                self.make_btn(
+                    f_ops,
+                    _t("rtss_rules_btn_run_exe", "▶ Aç"),
+                    lambda p=path: _launch_exe(p),
+                    fg=btn_run_fg,
+                    padx=6,
+                    pady=2,
+                    tooltip=_t("rtss_rules_run_exe_tip", "Bu uygulamayı doğrudan başlat"),
+                ).pack(side="left", padx=2)
+
+                def _make_del(target_exe=exe):
+                    def _do_del():
+                        cur = parse_rtss_app_rules_full(self.config)
+                        cur.pop(target_exe, None)
+                        _save_rules(cur)
+                        _render_rows()
+                    return _do_del
+
+                self.make_btn(
+                    f_ops,
+                    "🗑",
+                    _make_del(),
+                    fg=THEME["accent_rose"],
+                    padx=5,
+                    pady=2,
+                    tooltip=_t("rtss_rules_del_tip", "Bu kuralı sil"),
+                ).pack(side="left", padx=(2, 0))
+
+        def _add_rule():
+            raw_val = exe_combo.get().strip()
+            path = ""
+            if raw_val in display_to_info:
+                exe, path = display_to_info[raw_val]
+            else:
+                exe_part = raw_val.split("—")[0].strip()
+                if os.path.isabs(exe_part) and os.path.isfile(exe_part):
+                    path = os.path.normpath(exe_part)
+                exe = os.path.basename(exe_part).lower()
+            if not exe:
+                return
+            if "." not in exe:
+                exe += ".exe"
+            if not path and selected_browse_path["path"] and os.path.basename(selected_browse_path["path"]).lower() == exe:
+                path = selected_browse_path["path"]
+            if not path and exe in running_paths:
+                path = running_paths[exe]
+
+            act = rev_action_labels.get(act_combo.get(), "hide")
+            tier_val = rev_tier_labels.get(tier_combo.get(), "")
+            cur = parse_rtss_app_rules_full(self.config)
+            existing = cur.get(exe, {})
+            existing_path = existing.get("path", "")
+            cur[exe] = {"action": act, "path": path or existing_path, "tier": tier_val}
+            _save_rules(cur)
+            _render_rows()
+            exe_combo.set("")
+            selected_browse_path["path"] = ""
+            _flash_status(_t("rtss_rules_saved", "✓ Kaydedildi: {exe}").format(exe=exe))
+
+        self.make_btn(f_act, _t("rtss_rules_btn_add", "➕ Ekle / Güncelle"), _add_rule,
+                      fg=THEME["accent_green"], padx=10).pack(side="left")
+        lbl_status.pack(side="left", padx=8)
+
+        _render_rows()
+
+        f_bot = tk.Frame(win, bg=THEME["bg"])
+        f_bot.pack(fill="x", padx=14, pady=(0, 12))
+        tk.Label(
+            f_bot,
+            text=_t("rtss_rules_note_3d", "ℹ Oyun kapandığında önceki Akıllı Geçiş profiline dönülür; tüm kurallar GitHub Gist ile otomatik yedeklenir. RTSS yalnızca 3D oyun/uygulamalarda çizilir."),
+            font=(f_font, fs(7)),
+            fg=THEME["text_muted"],
+            bg=THEME["bg"],
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        self.make_btn(f_bot, _t("btn_close", "Kapat"), win.destroy, fg=THEME["text_primary"], padx=14).pack(side="right")
+
+    def get_rtss_text(self, total_wall_w, hourly_tl, total_tl, kwh, today_tl=0.0, hw_stats=None, custom_cfg=None, pos_override=None):
         cfg = custom_cfg if custom_cfg is not None else self.config
         hw = hw_stats or getattr(self, "_last_hw", {})
         
@@ -1086,7 +1692,7 @@ class CostTabMixin:
         if not all_parts:
             return ""
 
-        pos_mode = cfg.get("rtss_position", "top_right")
+        pos_mode = pos_override if pos_override is not None else cfg.get("rtss_position", "top_right")
         margin_x = int(cfg.get("rtss_margin_x", 1))
         margin_y = int(cfg.get("rtss_margin_y", 1))
 
